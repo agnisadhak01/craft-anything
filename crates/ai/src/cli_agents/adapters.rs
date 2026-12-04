@@ -347,7 +347,7 @@ impl AgentAdapters {
     pub fn built_in() -> AgentAdapters {
         AgentAdapters {
             adapters: vec![
-                Arc::new(ClaudeCode::claude_code()),
+                Arc::new(ClaudeCode::claude()),
                 Arc::new(ClaudeCode::openclaude()),
                 Arc::new(Codex),
                 Arc::new(GeminiCli),
@@ -512,7 +512,7 @@ pub struct ClaudeCode {
 
 impl ClaudeCode {
     /// Anthropic's `claude` CLI.
-    pub fn claude_code() -> Self {
+    pub fn claude() -> Self {
         Self { folder: None, kind: ClaudeKind::ClaudeCode }
     }
 
