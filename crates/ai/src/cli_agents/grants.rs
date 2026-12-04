@@ -67,7 +67,8 @@ const DECLARED: &[Declared] = &[
     Declared { id: "claude-code", path: Path::Argv, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::Yes },
     // Same headless MCP / permission-prompt / PostToolUse notes path as Claude Code (`openclaude -p`).
     Declared { id: "openclaude", path: Path::Argv, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::Yes },
-    // Project `.cursor/mcp.json` merge + `--approve-mcps`; no permission-prompt tool or mid-turn notes hook.
+    // Project `.cursor/mcp.json` + `.cursor/cli.json` (Craft MCP allow; Clean room native denials) + `--approve-mcps`;
+    // no Claude-style permission-prompt tool or mid-turn notes hook.
     Declared { id: "cursor-agent", path: Path::Argv, tool_server: Given::Yes, approvals: Given::No, mid_turn_notes: Given::No },
     // `codex exec` can't stop to ask anyone, so a tool is either pre-approved or refused by the
     // person's own Codex policy (#540); commands stay inside Codex's sandbox.

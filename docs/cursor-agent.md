@@ -14,6 +14,10 @@ Craft Anything can build with the person's own local [Cursor Agent CLI](https://
 - MCP is loaded from the **project** `.cursor/mcp.json`. Each builder/question run merges a stdio
   server named `craft-anything` pointing at `craft-anything-cli mcp` (Clean room / Deep args
   included). Craft Anything does **not** rewrite the global `~/.cursor/mcp.json`.
+- Permissions are merged into the **project** `.cursor/cli.json`: always allow
+  `Mcp(craft-anything:*)` so print/ask mode does not stall on MCP approval, and in Clean room also
+  deny `Shell(*)` / `Read(*)` / `Write(*)` / `WebFetch(*)` (deny still wins under `--force`). A
+  deep run clears those Clean room denials again and leaves the person's other rules alone.
 - Before a build starts, `agent status` is checked. Sign-in stays in the CLI (`agent login`) or via
   `CURSOR_API_KEY` already set for the Craft Anything process. Craft Anything never stores a Cursor
   API key in its own settings.
@@ -68,9 +72,10 @@ agent status
 ## Limits vs Claude Code / OpenClaude
 
 - No `--permission-prompt-tool`: Cursor-native edits under `--force` are not gated by Craft
-  Anything's approval policy. Prefer MCP tools for project changes; document residual risk.
+  Anything's approval UI the way Claude Code's are. Deep builds can still use native tools;
+  Clean room blocks them via `.cursor/cli.json` deny rules and routes work through Craft MCP
+  (`--clean-room`). Prefer MCP tools for project changes; residual risk remains if denials are
+  edited by hand or a newer Cursor Agent ignores project `cli.json`.
 - No mid-turn notes hook (Claude's PostToolUse). Notes during a turn are not pushed into Cursor.
-- Clean room builds are refused: Cursor Agent's own tools cannot be held to Craft Anything's
-  read/edit gate.
 - Live Detect → Check → short builder smoke should be re-checked after install on each machine;
   argument and stream-parser coverage is in `craft-anything-ai` tests.

@@ -70,17 +70,10 @@ impl AgentAdapter for CursorAgent {
         remote_check(host, Some(stop))
     }
 
-    /// Cursor has no permission-prompt tool; Clean room cannot keep its native tools off the original.
-    fn validate_access(&self, access: Access) -> Result<(), ToolError> {
-        match access {
-            Access::CleanRoomAnalyse | Access::CleanRoomBuild | Access::CleanRoomQuestion => {
-                Err(ToolError::invalid("Cursor Agent uses its own file and shell tools without asking Craft Anything, so a Clean room run can't hold it back.")
-                    .with_remediation(
-                        "Use a deep build for Cursor Agent. Clean room needs an agent that routes every read and edit through Craft Anything's tools.",
-                    ))
-            }
-            _ => Ok(()),
-        }
+    /// Clean room is held by project `.cursor/cli.json` denials (native Shell/Read/Write/WebFetch)
+    /// plus Craft MCP `--clean-room`; Cursor has no Claude-style permission-prompt tool.
+    fn validate_access(&self, _access: Access) -> Result<(), ToolError> {
+        Ok(())
     }
 
     /// Temp file whose name carries `craft-anything` so grants tests see the server; live runs also
@@ -93,10 +86,15 @@ impl AgentAdapter for CursorAgent {
     }
 
     fn args(&self, cx: &ArgsCx) -> Vec<String> {
-        if let Some(workspace) = cx.workspace
-            && let Err(e) = merge_project_mcp(workspace, cx.mcp)
-        {
-            log::warn!("Cursor Agent: could not merge project .cursor/mcp.json: {e}");
+        if let Some(workspace) = cx.workspace {
+            if let Err(e) = merge_project_mcp(workspace, cx.mcp) {
+                log::warn!("Cursor Agent: could not merge project .cursor/mcp.json: {e}");
+            }
+            // Allow Craft MCP without interactive approval; deny native tools in Clean room
+            // (deny still wins under `--force`). Deep runs clear those denials again.
+            if let Err(e) = merge_project_cli_permissions(workspace, cx.reads_checked) {
+                log::warn!("Cursor Agent: could not merge project .cursor/cli.json: {e}");
+            }
         }
         let mut a = Vec::new();
         a.extend(["-p".into(), "--output-format".into(), "stream-json".into()]);
@@ -104,8 +102,9 @@ impl AgentAdapter for CursorAgent {
         a.push("--trust".into());
         if cx.question {
             a.extend(["--mode".into(), "ask".into()]);
-        } else if cx.builder {
-            // Print mode cannot interactively approve Cursor-native tools; Auto builder allows them.
+        } else if cx.builder || cx.reads_checked {
+            // Print mode cannot interactively approve tools. `--force` still respects deny rules,
+            // so Clean room keeps native Shell/Read/Write off while Craft MCP (allowlisted) runs.
             a.push("--force".into());
         }
         if let Some(model) = cx.options.cli_model.as_deref().filter(|m| !m.trim().is_empty()) {
@@ -245,19 +244,29 @@ fn mcp_file_name(content: &str) -> String {
     format!("craft-anything-cursor-{:016x}.json", hash.finish())
 }
 
+/// Permission token that lets print/ask mode run Craft MCP without a "User rejected MCP" stall.
+const CRAFT_MCP_ALLOW: &str = "Mcp(craft-anything:*)";
+
+/// Native Cursor tools that Clean room must keep off the original (deny wins under `--force`).
+const CLEAN_ROOM_DENY: &[&str] = &["Shell(*)", "Read(*)", "Write(*)", "WebFetch(*)"];
+
+/// Read a Cursor JSON/JSONC object from `path`, or `fallback` when missing/unparseable.
+fn read_cursor_json_object(path: &Path, fallback: Value) -> Result<Value, ToolError> {
+    if !path.is_file() {
+        return Ok(fallback);
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| ToolError::io(format!("read {}", path.display()), e))?;
+    // JSONC: strip // line comments lightly so existing Cursor files still parse.
+    let stripped: String = text.lines().map(|line| line.split("//").next().unwrap_or(line).to_string()).collect::<Vec<_>>().join("\n");
+    Ok(serde_json::from_str(&stripped).unwrap_or(fallback))
+}
+
 /// Merge Craft Anything's stdio MCP server into `{workspace}/.cursor/mcp.json`, preserving other servers.
 fn merge_project_mcp(workspace: &Path, mcp: &McpCommand) -> Result<(), ToolError> {
     let dir = workspace.join(".cursor");
     std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(format!("create {}", dir.display()), e))?;
     let path = dir.join("mcp.json");
-    let mut root: Value = if path.is_file() {
-        let text = std::fs::read_to_string(&path).map_err(|e| ToolError::io(format!("read {}", path.display()), e))?;
-        // JSONC: strip // line comments lightly so existing Cursor files still parse.
-        let stripped: String = text.lines().map(|line| line.split("//").next().unwrap_or(line).to_string()).collect::<Vec<_>>().join("\n");
-        serde_json::from_str(&stripped).unwrap_or_else(|_| json!({ "mcpServers": {} }))
-    } else {
-        json!({ "mcpServers": {} })
-    };
+    let mut root = read_cursor_json_object(&path, json!({ "mcpServers": {} }))?;
     let servers = root.as_object_mut().ok_or_else(|| ToolError::invalid("Project .cursor/mcp.json root must be an object."))?;
     let entry = servers.entry("mcpServers".to_string()).or_insert_with(|| json!({}));
     let map = entry.as_object_mut().ok_or_else(|| ToolError::invalid("Project .cursor/mcp.json mcpServers must be an object."))?;
@@ -266,6 +275,42 @@ fn merge_project_mcp(workspace: &Path, mcp: &McpCommand) -> Result<(), ToolError
     let ordered: BTreeMap<String, Value> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     *entry = json!(ordered);
     let pretty = serde_json::to_string_pretty(&root).map_err(|e| ToolError::invalid(format!("Could not write mcp.json: {e}")))?;
+    craft_anything_platform::fs::write_atomic(&path, format!("{pretty}\n").as_bytes())?;
+    Ok(())
+}
+
+fn string_list(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Ensure Craft MCP is allowlisted; add or clear Clean room native-tool denials.
+fn merge_project_cli_permissions(workspace: &Path, clean_room: bool) -> Result<(), ToolError> {
+    let dir = workspace.join(".cursor");
+    std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(format!("create {}", dir.display()), e))?;
+    let path = dir.join("cli.json");
+    let mut root = read_cursor_json_object(&path, json!({}))?;
+    let obj = root.as_object_mut().ok_or_else(|| ToolError::invalid("Project .cursor/cli.json root must be an object."))?;
+    let perms = obj.entry("permissions".to_string()).or_insert_with(|| json!({}));
+    let perms_obj = perms.as_object_mut().ok_or_else(|| ToolError::invalid("Project .cursor/cli.json permissions must be an object."))?;
+
+    let mut allow = string_list(perms_obj.get("allow"));
+    if !allow.iter().any(|t| t == CRAFT_MCP_ALLOW) {
+        allow.push(CRAFT_MCP_ALLOW.to_string());
+    }
+    perms_obj.insert("allow".into(), json!(allow));
+
+    let mut deny = string_list(perms_obj.get("deny"));
+    deny.retain(|t| !CLEAN_ROOM_DENY.contains(&t.as_str()));
+    if clean_room {
+        for token in CLEAN_ROOM_DENY {
+            deny.push((*token).to_string());
+        }
+    }
+    perms_obj.insert("deny".into(), json!(deny));
+
+    let pretty = serde_json::to_string_pretty(&root).map_err(|e| ToolError::invalid(format!("Could not write cli.json: {e}")))?;
     craft_anything_platform::fs::write_atomic(&path, format!("{pretty}\n").as_bytes())?;
     Ok(())
 }
@@ -397,6 +442,45 @@ mod tests {
     }
 
     #[test]
+    fn project_cli_json_allows_craft_mcp_and_toggles_clean_room_denies() {
+        let dir = tempfile::tempdir().unwrap();
+        let cursor = dir.path().join(".cursor");
+        std::fs::create_dir_all(&cursor).unwrap();
+        std::fs::write(cursor.join("cli.json"), r#"{"permissions":{"allow":["Shell(ls)"],"deny":["Shell(rm)"]}}"#).unwrap();
+
+        merge_project_cli_permissions(dir.path(), true).unwrap();
+        let clean: Value = serde_json::from_str(&std::fs::read_to_string(cursor.join("cli.json")).unwrap()).unwrap();
+        let allow = clean["permissions"]["allow"].as_array().unwrap();
+        assert!(allow.iter().any(|v| v.as_str() == Some("Shell(ls)")));
+        assert!(allow.iter().any(|v| v.as_str() == Some(CRAFT_MCP_ALLOW)));
+        let deny = clean["permissions"]["deny"].as_array().unwrap();
+        assert!(deny.iter().any(|v| v.as_str() == Some("Shell(rm)")));
+        for token in CLEAN_ROOM_DENY {
+            assert!(deny.iter().any(|v| v.as_str() == Some(*token)), "{token}");
+        }
+
+        merge_project_cli_permissions(dir.path(), false).unwrap();
+        let deep: Value = serde_json::from_str(&std::fs::read_to_string(cursor.join("cli.json")).unwrap()).unwrap();
+        let deny = deep["permissions"]["deny"].as_array().unwrap();
+        assert!(deny.iter().any(|v| v.as_str() == Some("Shell(rm)")));
+        for token in CLEAN_ROOM_DENY {
+            assert!(!deny.iter().any(|v| v.as_str() == Some(*token)), "{token} cleared for deep");
+        }
+        assert!(deep["permissions"]["allow"].as_array().unwrap().iter().any(|v| v.as_str() == Some(CRAFT_MCP_ALLOW)));
+    }
+
+    #[test]
+    fn clean_room_analyse_passes_force_so_allowlisted_mcp_can_run() {
+        let mcp = McpCommand { command: "craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
+        let options = BackendOptions::default();
+        let mut c = cx(&options, &mcp, false, false, None);
+        c.reads_checked = true;
+        let args = CursorAgent.args(&c);
+        assert!(args.iter().any(|a| a == "--force"));
+        assert!(!args.iter().any(|a| a == "--mode"));
+    }
+
+    #[test]
     fn stream_parser_reads_init_assistant_tools_and_result() {
         let mut p = StreamParser::new(Arc::new(CursorAgent));
         let events = CursorAgent.parse(
@@ -459,8 +543,9 @@ mod tests {
     }
 
     #[test]
-    fn clean_room_is_refused() {
-        assert!(CursorAgent.validate_access(Access::CleanRoomBuild).is_err());
+    fn clean_room_and_deep_are_both_allowed() {
+        assert!(CursorAgent.validate_access(Access::CleanRoomBuild).is_ok());
+        assert!(CursorAgent.validate_access(Access::CleanRoomQuestion).is_ok());
         assert!(CursorAgent.validate_access(Access::Build).is_ok());
     }
 }
