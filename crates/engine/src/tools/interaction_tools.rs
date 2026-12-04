@@ -2078,8 +2078,15 @@ mod tests {
             format!("head \"{beside}/craft.json\""),
         ];
         for cmd in &allowed {
-            assert_eq!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})), [ActionKind::Commands], "{cmd}");
-            assert_eq!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Allow, "{cmd}");
+            // On Windows a Bash tool may still be run through cmd (#2535), so a read that
+            // contains cmd's special characters is not the POSIX read exception.
+            let posix_read = !cfg!(windows) || !cmd.chars().any(|c| CMD_SPECIAL.contains(&c));
+            if posix_read {
+                assert_eq!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})), [ActionKind::Commands], "{cmd}");
+                assert_eq!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Allow, "{cmd}");
+            } else {
+                assert_eq!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})), [ActionKind::System], "{cmd}");
+            }
         }
         let refused = [
             "echo x > craft.json".to_string(),
@@ -2587,9 +2594,14 @@ mod tests {
     #[test]
     fn auto_mode_resolves_a_delete_after_a_leading_cd() {
         let (_d, mut w) = ws();
-        // A path outside the temp folder, as in the other auto-mode delete tests, so `..` can
-        // land somewhere the guard must refuse.
-        w.root = PathBuf::from(if cfg!(windows) { "D:/Projects/MyGame" } else { "/Users/Me/Projects/MyGame" });
+        // A real folder outside the temp allowance, so `..` is refused rather than allowed for
+        // being under temp. Fake drive letters (for example `D:/…`) fail closed when the drive
+        // is missing, which would make the project's own children look outside.
+        let build = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&build).unwrap();
+        let project = tempfile::Builder::new().prefix("MyGame-cd-").tempdir_in(&build).unwrap();
+        w.root = project.path().to_path_buf();
+        let _project = project;
         let rm = |cmd: &str| never_unasked(Some(&w), "Bash", &json!({"command": cmd}));
         for inside in ["rm -r app/../reports/run", "rm -r reports/100%", "cd ./app && rm -r ../reports/run"] {
             assert_eq!(rm(inside), None, "{inside}");
@@ -2848,7 +2860,6 @@ mod tests {
             "builtin cd && r^m -rf Documents",
             "find . -execdir rm -rf Documents",
             "cd app \\&& rm -rf reports",
-            "rm -rf reports/v\\ictim",
             "bash -c 'cd ~ && rm -rf Documents'",
             "sh -c 'rm -rf Documents'",
             "cmd /c del Documents",
@@ -2887,6 +2898,12 @@ mod tests {
         ] {
             assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
         }
+        // On Unix `v\ictim` is an escaped spelling the guard can't compare; on Windows `\` is a
+        // path separator and `reports/v/ictim` stays inside the project.
+        #[cfg(unix)]
+        assert!(command_deletes_outside(r"rm -rf reports/v\ictim", &w, &w.app_dir()));
+        #[cfg(windows)]
+        assert!(!command_deletes_outside(r"rm -rf reports/v\ictim", &w, &w.app_dir()), "backslash separates path parts");
         let moved = format!("cd ./a && mv {}/app/a link && rm -rf ../Documents", w.root.display());
         assert!(command_deletes_outside(&moved, &w, &w.app_dir()), "{moved}");
         for cmd in [
@@ -3001,7 +3018,11 @@ mod tests {
         let (_d, mut w) = ws();
         // Outside the temp folder, so `../reports` is outside from the project root but inside
         // from app/.
-        w.root = PathBuf::from(if cfg!(windows) { "D:/Projects/MyGame" } else { "/Users/Me/Projects/MyGame" });
+        let build = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&build).unwrap();
+        let project = tempfile::Builder::new().prefix("MyGame-cwd-").tempdir_in(&build).unwrap();
+        w.root = project.path().to_path_buf();
+        let _project = project;
         let input = json!({"command": "rm -r ../reports/run", "cwd": w.app_dir().display().to_string()});
         assert_eq!(kind_of(Some(&w), "Bash", &input), ActionKind::DeleteOutside);
     }
@@ -3082,8 +3103,14 @@ mod tests {
         // Regression: arguments were split at every space, quotes included, so the first half of
         // `"…/MyGame Backup/report"` read as the project folder and the folder beside it was deleted.
         let (_d, mut w) = ws();
-        let projects = if cfg!(windows) { "D:/Unreal Projects" } else { "/Users/Me/Unreal Projects" };
-        w.root = PathBuf::from(format!("{projects}/MyGame"));
+        // Real folders outside temp (not a hard-coded drive that may be missing on the host).
+        let build = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&build).unwrap();
+        let spaced = tempfile::Builder::new().prefix("spaced-").tempdir_in(&build).unwrap();
+        let projects_path = spaced.path().join("Unreal Projects");
+        std::fs::create_dir_all(projects_path.join("MyGame")).unwrap();
+        let projects = projects_path.display().to_string().replace('\\', "/");
+        w.root = projects_path.join("MyGame");
         let rm = |cmd: String| never_unasked(Some(&w), "Bash", &json!({"command": cmd}));
         for beside in [
             format!("rm -rf \"{projects}/MyGame Backup/report\""),
@@ -3100,10 +3127,14 @@ mod tests {
             assert_eq!(rm(own.clone()), None, "{own}");
         }
         // The case that went through: a parent without spaces, so the first half matched the project.
-        let plain = if cfg!(windows) { "D:/Projects" } else { "/Users/Me/Projects" };
-        w.root = PathBuf::from(format!("{plain}/MyGame"));
+        let plain_base = tempfile::Builder::new().prefix("plain-").tempdir_in(&build).unwrap();
+        let plain_path = plain_base.path().join("Projects");
+        std::fs::create_dir_all(plain_path.join("MyGame")).unwrap();
+        let plain = plain_path.display().to_string().replace('\\', "/");
+        w.root = plain_path.join("MyGame");
         let beside = format!("rm -rf \"{plain}/MyGame Backup/report\"");
         assert!(never_unasked(Some(&w), "Bash", &json!({"command": beside})).is_some(), "{beside}");
+        let _keep = (spaced, plain_base);
     }
 
     #[test]

@@ -455,11 +455,13 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
             let model = if *default { None } else { model.clone().or_else(|| hub.options().get(name).and_then(|o| o.cli_model.clone())) };
             // Claude Code keeps no live catalogue, so `--default` is its "no --model" choice:
             // `set_model` clears the override directly instead of a catalogue selection.
-            let claude_code = *default
+            let claude_family = *default
                 && hub.backends().iter().any(|b| {
-                    b.name == *name && b.kind == BackendKind::AgentCli && craft_anything_ai::cli_agents::adapter_for(&b.model).ids().contains(&"claude-code")
+                    b.name == *name
+                        && b.kind == BackendKind::AgentCli
+                        && craft_anything_ai::cli_agents::is_claude_family(craft_anything_ai::cli_agents::adapter_for(&b.model).as_ref())
                 });
-            if claude_code {
+            if claude_family {
                 return match hub.set_model(name, craft_anything_ai::anthropic::CLAUDE_CODE_DEFAULT) {
                     Ok(found) => {
                         emit(&json!({"name": name, "model": craft_anything_ai::anthropic::CLAUDE_CODE_DEFAULT, "found": found}), f);

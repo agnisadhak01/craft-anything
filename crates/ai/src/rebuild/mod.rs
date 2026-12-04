@@ -721,29 +721,30 @@ fn configured_continues(args: &[String]) -> bool {
     args.iter().any(|a| a == "--continue" || a == "-c")
 }
 
-/// Refuse saved Claude Code arguments that would continue the project's Deep session in Clean
-/// room: a `--resume` of its id or a `--continue`/`-c` of the latest conversation bypasses the
-/// mode filter and carries what that session read.
+/// Refuse saved Claude Code / OpenClaude arguments that would continue the project's Deep session
+/// in Clean room: a `--resume` of its id or a `--continue`/`-c` of the latest conversation
+/// bypasses the mode filter and carries what that session read.
 fn refuse_deep_session_reuse_in_clean_room(ws: &Workspace, model: &str, args: &[String], deep: bool) -> Result<(), ToolError> {
-    if deep || !crate::cli_agents::adapter_for(model).ids().contains(&"claude-code") {
+    if deep || !crate::cli_agents::is_claude_family(crate::cli_agents::adapter_for(model).as_ref()) {
         return Ok(());
     }
+    let name = crate::cli_agents::display_for(model);
     let Some(saved) = ws.manifest.agent_session_for(model).filter(|_| ws.manifest.agent_session_deep.unwrap_or(true)) else {
         return Ok(());
     };
     if configured_resumes(args).contains(&saved) {
         return Err(ToolError::new(
             ErrorCode::BadSettings,
-            format!("The saved Claude Code arguments resume session {saved}, which was saved in Deep mode, so this Clean room run is refused: that session may have read inside the original."),
+            format!("The saved {name} arguments resume session {saved}, which was saved in Deep mode, so this Clean room run is refused: that session may have read inside the original."),
         )
-        .with_remediation(format!("Remove `--resume {saved}` from the Claude Code backend's extra arguments (config.toml), or run this in Deep mode.")));
+        .with_remediation(format!("Remove `--resume {saved}` from the {name} backend's extra arguments (config.toml), or run this in Deep mode.")));
     }
     if configured_continues(args) {
         return Err(ToolError::new(
             ErrorCode::BadSettings,
-            "The saved Claude Code arguments continue the most recent conversation, which may be this project's Deep session, so this Clean room run is refused: that session may have read inside the original.",
+            format!("The saved {name} arguments continue the most recent conversation, which may be this project's Deep session, so this Clean room run is refused: that session may have read inside the original."),
         )
-        .with_remediation("Remove `--continue`/`-c` from the Claude Code backend's extra arguments (config.toml), or run this in Deep mode."));
+        .with_remediation(format!("Remove `--continue`/`-c` from the {name} backend's extra arguments (config.toml), or run this in Deep mode.")));
     }
     Ok(())
 }

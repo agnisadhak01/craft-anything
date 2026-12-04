@@ -59,6 +59,8 @@ folder, and a release or an allow rule added later could change them) (#564):
   requests (planning, our tools) are allowed.
 - Other agents (Codex, Gemini CLI, OpenCode, Antigravity, Hermes, Maki) are not held to this in a
   chat: they keep whatever sandbox they have, if any. See the roadmap's R2.2.
+- **OpenClaude** (`openclaude`) reuses this same headless path as a separate harness with
+  `~/.openclaude` / `OPENCLAUDE_CONFIG_DIR`. See [openclaude.md](openclaude.md).
 
 Not yet checked live against Claude Code or an ACP agent (the tests cover the flags and the
 approver).

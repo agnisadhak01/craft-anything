@@ -60,11 +60,11 @@ pub trait ToolHost: Send + Sync {
 /// The real host: the engine.
 pub struct EngineHost(pub Arc<Engine>);
 
-/// Remove keys model APIs dislike at the schema root, and write boolean sub-schemas as objects.
+/// Remove keys model APIs dislike at the schema root, inline `$ref`s / strip `$ref` siblings for
+/// Codex, and write boolean sub-schemas as objects.
 fn clean_schema(mut s: Value) -> Value {
+    s = craft_anything_engine::tool::for_model_apis(s);
     if let Some(o) = s.as_object_mut() {
-        o.remove("$schema");
-        o.remove("title");
         if !o.contains_key("type") {
             o.insert("type".into(), json!("object"));
         }

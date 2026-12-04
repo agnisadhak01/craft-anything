@@ -65,6 +65,8 @@ struct Declared {
 /// ride the session; a per-message row's are checked against its arguments and environment.
 const DECLARED: &[Declared] = &[
     Declared { id: "claude-code", path: Path::Argv, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::Yes },
+    // Same headless MCP / permission-prompt / PostToolUse notes path as Claude Code (`openclaude -p`).
+    Declared { id: "openclaude", path: Path::Argv, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::Yes },
     // Project `.cursor/mcp.json` merge + `--approve-mcps`; no permission-prompt tool or mid-turn notes hook.
     Declared { id: "cursor-agent", path: Path::Argv, tool_server: Given::Yes, approvals: Given::No, mid_turn_notes: Given::No },
     // `codex exec` can't stop to ask anyone, so a tool is either pre-approved or refused by the
@@ -280,14 +282,13 @@ mod tests {
     fn the_table_shows_every_adapter_and_the_plain_one() {
         let rows = table(&AgentAdapters::built_in());
         let ids: Vec<&str> = rows.iter().map(|(id, _)| *id).collect();
-        assert!(ids.contains(&"claude-code") && ids.contains(&"codex"), "the built-in adapters are listed");
+        assert!(ids.contains(&"claude-code") && ids.contains(&"openclaude") && ids.contains(&"codex"), "the built-in adapters are listed");
         assert_eq!(ids.last(), Some(&"plain"), "the plain adapter comes last");
         assert_eq!(ids.len(), adapters().len() + 1, "one row per adapter, and the plain one");
+        let full = Grants { tool_server: Given::Yes, approvals: Given::Yes, resume: Given::Yes, mid_turn_notes: Given::Yes, long_message: Given::Yes };
         let claude = rows.iter().find(|(id, _)| *id == "claude-code").map(|(_, g)| *g).expect("Claude Code's row");
-        assert_eq!(
-            claude,
-            Grants { tool_server: Given::Yes, approvals: Given::Yes, resume: Given::Yes, mid_turn_notes: Given::Yes, long_message: Given::Yes },
-            "Claude Code gets everything today; the other rows are what to bring up to it"
-        );
+        assert_eq!(claude, full, "Claude Code gets everything today; the other rows are what to bring up to it");
+        let openclaude = rows.iter().find(|(id, _)| *id == "openclaude").map(|(_, g)| *g).expect("OpenClaude's row");
+        assert_eq!(openclaude, full, "OpenClaude shares Claude Code's headless grants");
     }
 }

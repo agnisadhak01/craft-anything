@@ -106,7 +106,9 @@ New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 $Exes = $Bins | ForEach-Object { "$_.exe" }
 foreach ($exe in $Exes) { Copy-Item (Join-Path $Bin $exe) $Stage }
 
-& (Join-Path $PSScriptRoot 'sign.ps1') @($Exes | ForEach-Object { Join-Path $Stage $_ })
+# Pass -Files explicitly: Windows PowerShell 5.1 joins a splatted path array into one
+  # Resolve-Path argument, which breaks signing (and the unsigned skip) on local package runs.
+  & (Join-Path $PSScriptRoot 'sign.ps1') -Files @($Exes | ForEach-Object { Join-Path $Stage $_ })
 
 # ---- MSI ---------------------------------------------------------------------------------------
 # The setup wizard's art, drawn here from the app icon so the MSI shows Craft Anything rather than

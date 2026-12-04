@@ -160,8 +160,10 @@ Switch in the title bar or Settings, with `settings_set deep_mode true`, or for 
 Building needs a coding agent on your computer. **Claude Code** is supported first: Craft
 Anything runs your own, unmodified `claude` program, which uses your own sign-in; Craft Anything
 never sees or handles your account. Your use of it falls under your own agreement with
-Anthropic. See [docs/claude-code.md](docs/claude-code.md) for how and why. A Codex adapter
-exists but hasn't been verified on a real install yet. **GitHub Copilot** can use your installed
+Anthropic. See [docs/claude-code.md](docs/claude-code.md) for how and why. **OpenClaude**
+(`openclaude`) is a separate Claude-compatible harness with its own `~/.openclaude` config and
+provider sign-in (including ChatGPT Codex OAuth); see [docs/openclaude.md](docs/openclaude.md).
+A Codex adapter exists but hasn't been verified on a real install yet. **GitHub Copilot** can use your installed
 Copilot CLI through ACP: sign in separately with `copilot login`. **Grok Build** can use your
 installed `grok` program through ACP (`grok agent stdio`): sign in separately with `grok login`.
 See [docs/grok.md](docs/grok.md). **Kimi Code CLI** can use your installed `kimi` program through

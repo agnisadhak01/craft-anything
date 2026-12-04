@@ -43,6 +43,7 @@ pub const MCP_NAME: &str = "craft-anything";
 /// Known agent CLIs: (agent id, program, display name).
 pub const KNOWN: &[(&str, &str, &str)] = &[
     ("claude-code", "claude", "Claude Code"),
+    ("openclaude", "openclaude", "OpenClaude"),
     ("cursor-agent", "cursor-agent", "Cursor Agent"),
     ("codex", "codex", "Codex"),
     ("copilot", "copilot", "GitHub Copilot"),
@@ -60,6 +61,12 @@ pub const KNOWN: &[(&str, &str, &str)] = &[
     ("kimi-code", "kimi", "Kimi Code CLI"),
     ("zcode", "zcode", "ZCode"),
 ];
+
+/// Whether `adapter` is Claude Code or OpenClaude: same headless flags, stream-json and folder-based sign-in.
+pub fn is_claude_family(adapter: &dyn adapters::AgentAdapter) -> bool {
+    let ids = adapter.ids();
+    ids.contains(&"claude-code") || ids.contains(&"openclaude")
+}
 
 pub fn program_for(agent: &str) -> String {
     KNOWN.iter().find(|(id, _, _)| *id == agent).map(|(_, p, _)| p.to_string()).unwrap_or_else(|| agent.to_string())
@@ -763,44 +770,68 @@ fn verify_flags_within(proc: Process, help_args: &[&str], needed: &[&str], timeo
 /// The fix for a sign-in failure, in plain words. Sign-in always happens in Claude Code itself;
 /// we never see or handle the account.
 pub fn sign_in_hint(message: &str) -> Option<String> {
-    sign_in_hint_in(message, adapters::in_flatpak(), None)
+    sign_in_hint_in(message, adapters::in_flatpak(), None, adapters::ClaudeKind::ClaudeCode)
 }
 
-/// [`sign_in_hint`] for a Flatpak or not, and for Claude Code in a folder chosen for it
-/// (`folder`), whose sign-in is its own: the command signs in there. In a Flatpak, Claude Code
+/// [`sign_in_hint`] for a Flatpak or not, and for Claude Code / OpenClaude in a folder chosen for
+/// it (`folder`), whose sign-in is its own: the command signs in there. In a Flatpak, the CLI
 /// keeps its sign-in and conversations in a folder of the app's own (#506), so signing in from a
 /// normal terminal signs in the other copy: it's done through the sandbox, with that folder.
-pub(crate) fn sign_in_hint_in(message: &str, flatpak: bool, folder: Option<&Path>) -> Option<String> {
+pub(crate) fn sign_in_hint_in(message: &str, flatpak: bool, folder: Option<&Path>, kind: adapters::ClaudeKind) -> Option<String> {
     let m = message.to_ascii_lowercase();
     let wants_sign_in = ["authenticat", "oauth", "log in", "login", "not logged", "api key", "unauthorized"].iter().any(|w| m.contains(w));
     if !wants_sign_in {
         return None;
     }
+    let name = kind.display();
+    let program = kind.program();
+    let folder_var = kind.folder_var();
     let folder = folder.map(|f| f.to_string_lossy().into_owned());
-    Some(match (flatpak, folder) {
-        (true, None) => format!("Sign in to Claude Code inside this app's sandbox: open a terminal and run `{FLATPAK_SIGN_IN}`, then try again."),
-        (true, Some(f)) => format!(
-            "Sign in to Claude Code inside this app's sandbox, in the folder chosen for it: open a terminal and run `{}`, then try again.",
-            flatpak_sign_in(&crate::ssh::shell_quote(&f))
+    Some(match (kind, flatpak, folder) {
+        (adapters::ClaudeKind::ClaudeCode, true, None) => {
+            format!("Sign in to {name} inside this app's sandbox: open a terminal and run `{FLATPAK_CLAUDE_SIGN_IN}`, then try again.")
+        }
+        (adapters::ClaudeKind::OpenClaude, true, None) => {
+            format!("Sign in to {name} inside this app's sandbox: open a terminal and run `{FLATPAK_OPENCLAUDE_SIGN_IN}`, then try again.")
+        }
+        (_, true, Some(f)) => format!(
+            "Sign in to {name} inside this app's sandbox, in the folder chosen for it: open a terminal and run `{}`, then try again.",
+            flatpak_sign_in(folder_var, program, &crate::ssh::shell_quote(&f))
         ),
-        (false, None) => "Sign in to Claude Code: open a terminal and run `claude auth login` (or start `claude` and type /login), then try again.".to_string(),
-        (false, Some(f)) if cfg!(windows) => format!(
-            "Sign in to Claude Code in the folder chosen for it: open PowerShell and run `$env:CLAUDE_CONFIG_DIR='{}'; claude auth login`, then try again.",
+        (adapters::ClaudeKind::ClaudeCode, false, None) => {
+            format!("Sign in to {name}: open a terminal and run `{program} auth login` (or start `{program}` and type /login), then try again.")
+        }
+        (adapters::ClaudeKind::OpenClaude, false, None) => format!(
+            "Sign in to {name}: open a terminal, run `{program}`, and complete its provider sign-in (ChatGPT Codex OAuth or another configured provider), then try again."
+        ),
+        (adapters::ClaudeKind::ClaudeCode, false, Some(f)) if cfg!(windows) => format!(
+            "Sign in to {name} in the folder chosen for it: open PowerShell and run `$env:{folder_var}='{}'; {program} auth login`, then try again.",
             f.replace('\'', "''")
         ),
-        (false, Some(f)) => format!(
-            "Sign in to Claude Code in the folder chosen for it: open a terminal and run `CLAUDE_CONFIG_DIR={} claude auth login`, then try again.",
+        (adapters::ClaudeKind::ClaudeCode, false, Some(f)) => format!(
+            "Sign in to {name} in the folder chosen for it: open a terminal and run `{folder_var}={} {program} auth login`, then try again.",
+            crate::ssh::shell_quote(&f)
+        ),
+        (adapters::ClaudeKind::OpenClaude, false, Some(f)) if cfg!(windows) => format!(
+            "Sign in to {name} in the folder chosen for it: open PowerShell and run `$env:{folder_var}='{}'; {program}`, complete provider sign-in there, then try again.",
+            f.replace('\'', "''")
+        ),
+        (adapters::ClaudeKind::OpenClaude, false, Some(f)) => format!(
+            "Sign in to {name} in the folder chosen for it: open a terminal and run `{folder_var}={} {program}`, complete provider sign-in there, then try again.",
             crate::ssh::shell_quote(&f)
         ),
     })
 }
 
 /// Signing in for the Claude Code that a Flatpak build starts: the same folder it will use.
-const FLATPAK_SIGN_IN: &str = "flatpak run --command=sh ai.storyteller.craft-anything -c 'CLAUDE_CONFIG_DIR=\"$XDG_DATA_HOME/craft-anything/claude\" \"$HOME/.local/bin/claude\" auth login'";
+const FLATPAK_CLAUDE_SIGN_IN: &str = "flatpak run --command=sh ai.storyteller.craft-anything -c 'CLAUDE_CONFIG_DIR=\"$XDG_DATA_HOME/craft-anything/claude\" \"$HOME/.local/bin/claude\" auth login'";
 
-/// [`FLATPAK_SIGN_IN`] for a chosen folder, already quoted for the sandbox's shell.
-fn flatpak_sign_in(quoted: &str) -> String {
-    let inner = format!("CLAUDE_CONFIG_DIR={quoted} \"$HOME/.local/bin/claude\" auth login");
+/// Signing in for OpenClaude under Flatpak: its own writable config home.
+const FLATPAK_OPENCLAUDE_SIGN_IN: &str = "flatpak run --command=sh ai.storyteller.craft-anything -c 'OPENCLAUDE_CONFIG_DIR=\"$XDG_DATA_HOME/craft-anything/openclaude\" \"$HOME/.local/bin/openclaude\"'";
+
+/// Flatpak sign-in for a chosen folder, already quoted for the sandbox's shell.
+fn flatpak_sign_in(folder_var: &str, program: &str, quoted: &str) -> String {
+    let inner = format!("{folder_var}={quoted} \"$HOME/.local/bin/{program}\"");
     format!("flatpak run --command=sh ai.storyteller.craft-anything -c {}", crate::ssh::shell_quote(&inner))
 }
 
@@ -811,7 +842,7 @@ pub const TOO_OLD_FOR_MODEL: &str = "does not support this model";
 /// Claude Code's failure in plain words, and its fix when the person can make one: a version too
 /// old for the model (#165), or a sign-in.
 pub fn claude_code_failure(why: &str) -> (String, Option<String>) {
-    claude_code_failure_in(why, None)
+    claude_code_failure_in(why, None, adapters::ClaudeKind::ClaudeCode)
 }
 
 /// [`claude_code_failure`] for Claude Code in a folder chosen for it (`folder`), whose sign-in is
@@ -839,17 +870,18 @@ pub(crate) fn plan_limit_fix(kind: &str, resets_at: Option<u64>, now: u64) -> St
     )
 }
 
-pub(crate) fn claude_code_failure_in(why: &str, folder: Option<&Path>) -> (String, Option<String>) {
+pub(crate) fn claude_code_failure_in(why: &str, folder: Option<&Path>, kind: adapters::ClaudeKind) -> (String, Option<String>) {
+    let name = kind.display();
+    let program = kind.program();
     if why.to_ascii_lowercase().contains(TOO_OLD_FOR_MODEL) {
         return (
-            format!("Claude Code is too old for the model it was asked to use ({}).", why.chars().take(200).collect::<String>()),
-            Some(
-                "Update the `claude` command-line tool, which is installed and updated apart from the Claude desktop app: open a terminal and run `claude update`, then try again. Or choose another model for Claude Code in Settings → AI."
-                    .into(),
-            ),
+            format!("{name} is too old for the model it was asked to use ({}).", why.chars().take(200).collect::<String>()),
+            Some(format!(
+                "Update the `{program}` command-line tool: open a terminal and run `{program} update`, then try again. Or choose another model for {name} in Settings → AI."
+            )),
         );
     }
-    (format!("Claude Code stopped: {why}"), sign_in_hint_in(why, adapters::in_flatpak(), folder))
+    (format!("{name} stopped: {why}"), sign_in_hint_in(why, adapters::in_flatpak(), folder, kind))
 }
 
 /// Variables a Claude Code session sets for its own child processes. When Craft Anything itself
@@ -1736,7 +1768,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     }
     // Claude Code's total is the session's running total (#1187); a question's copy is answered by
     // question.rs, which keeps no cost for it.
-    let cost_usd = if adapter.ids().contains(&"claude-code") && !spec.question {
+    let cost_usd = if is_claude_family(adapter.as_ref()) && !spec.question {
         claude_cost::turn_cost(spec.cost_totals.as_deref(), resume.as_deref(), p.session_id.as_deref(), p.cost_usd)
     } else {
         p.cost_usd
@@ -2398,26 +2430,26 @@ mod tests {
         assert_eq!(adapters::flatpak_claude_dir_in(true, true, data()), None, "their own choice stays");
         assert_eq!(adapters::flatpak_claude_dir_in(false, false, data()), None, "a normal install keeps ~/.claude");
         assert_eq!(adapters::flatpak_claude_dir_in(true, false, None), None);
-        let hint = sign_in_hint_in("Not logged in", true, None).unwrap();
+        let hint = sign_in_hint_in("Not logged in", true, None, adapters::ClaudeKind::ClaudeCode).unwrap();
         assert!(hint.contains("flatpak run") && hint.contains("CLAUDE_CONFIG_DIR") && hint.contains("auth login"), "{hint}");
-        assert!(sign_in_hint_in("Not logged in", false, None).unwrap().contains("`claude auth login`"));
-        assert_eq!(sign_in_hint_in("all fine", true, None), None);
+        assert!(sign_in_hint_in("Not logged in", false, None, adapters::ClaudeKind::ClaudeCode).unwrap().contains("`claude auth login`"));
+        assert_eq!(sign_in_hint_in("all fine", true, None, adapters::ClaudeKind::ClaudeCode), None);
     }
 
     /// Claude Code in a folder chosen for it signs in there: the fix names that folder, quoted.
     #[test]
     fn signing_in_claude_code_in_its_chosen_folder_names_the_folder() {
         let folder = Path::new("/Users/someone/Claude work");
-        let hint = sign_in_hint_in("Not logged in", false, Some(folder)).unwrap();
+        let hint = sign_in_hint_in("Not logged in", false, Some(folder), adapters::ClaudeKind::ClaudeCode).unwrap();
         if cfg!(windows) {
             assert!(hint.contains("$env:CLAUDE_CONFIG_DIR='/Users/someone/Claude work'; claude auth login"), "{hint}");
         } else {
             assert!(hint.contains("`CLAUDE_CONFIG_DIR='/Users/someone/Claude work' claude auth login`"), "{hint}");
         }
-        let hint = sign_in_hint_in("Not logged in", true, Some(folder)).unwrap();
+        let hint = sign_in_hint_in("Not logged in", true, Some(folder), adapters::ClaudeKind::ClaudeCode).unwrap();
         assert!(hint.starts_with("Sign in to Claude Code inside this app's sandbox, in the folder") && hint.contains("Claude work"), "{hint}");
         assert!(!hint.contains("XDG_DATA_HOME"), "the chosen folder, not the sandbox's own: {hint}");
-        let (_, fix) = claude_code_failure_in("Invalid API key · Please run /login", Some(folder));
+        let (_, fix) = claude_code_failure_in("Invalid API key · Please run /login", Some(folder), adapters::ClaudeKind::ClaudeCode);
         assert!(fix.is_some_and(|f| f.contains("Claude work")));
     }
 
@@ -2510,6 +2542,50 @@ mod tests {
             let cli = PathBuf::from(cli.replace('\\', std::path::MAIN_SEPARATOR_STR));
             assert!(!is_cursor_editor(&cli), "{}", cli.display());
         }
+    }
+
+    /// OpenClaude is a distinct harness: same headless flags as Claude Code, its own program and
+    /// `OPENCLAUDE_CONFIG_DIR`, and Codex-friendly model choices that do not force Anthropic aliases.
+    #[test]
+    fn openclaude_is_a_distinct_claude_family_harness() {
+        assert_eq!(program_for("openclaude"), "openclaude");
+        assert_eq!(display_for("openclaude"), "OpenClaude");
+        let adapter = adapter_for("openclaude");
+        assert!(is_claude_family(adapter.as_ref()));
+        assert_eq!(adapter.ids(), &["openclaude"]);
+        assert_eq!(adapter.folder_var(), Some("OPENCLAUDE_CONFIG_DIR"));
+        assert!(adapter.answers_questions() && adapter.prompt_on_stdin() && adapter.resumes());
+        let models = adapter
+            .model_choices(
+                &BackendConfig {
+                    name: "OpenClaude".into(),
+                    kind: BackendKind::AgentCli,
+                    model: "openclaude".into(),
+                    base_url: None,
+                    ssh_host: None,
+                    enabled: true,
+                },
+                &BackendOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(models.first().map(String::as_str), Some(crate::anthropic::CLAUDE_CODE_DEFAULT));
+        assert!(models.iter().any(|m| m == "gpt-6-luna"), "{models:?}");
+        assert!(!models.iter().any(|m| m.starts_with("claude-")), "do not force Anthropic models onto Codex OAuth: {models:?}");
+        let a = build_args(adapter.as_ref(), &BackendOptions::default(), "q", "PRE", &mcp(), None, Access::Analyse);
+        assert!(a.windows(2).any(|w| w == ["--output-format", "stream-json"]) && a.contains(&"--verbose".into()), "{a:?}");
+        assert!(!a.iter().any(|x| x == "--model"), "no --model unless chosen: {a:?}");
+        let with_model = BackendOptions { cli_model: Some("gpt-6-luna".into()), ..Default::default() };
+        let b = build_args(adapter.as_ref(), &with_model, "q", "PRE", &mcp(), None, Access::Analyse);
+        assert!(b.windows(2).any(|w| w == ["--model", "gpt-6-luna"]), "{b:?}");
+        let config = tempfile::tempdir().unwrap();
+        let options = BackendOptions { config_dir: Some(config.path().display().to_string()), ..Default::default() };
+        let open = AgentAdapters::built_in().for_backend("openclaude", &options);
+        assert_eq!(open.folder_var(), Some("OPENCLAUDE_CONFIG_DIR"));
+        assert!(!open.signed_in_before());
+        std::fs::write(config.path().join(".credentials.json"), b"{}").unwrap();
+        assert!(open.signed_in_before(), "credentials file presence only; contents unread");
+        let g = grants::grants(adapter.as_ref());
+        assert!(g.tool_server.given() && g.approvals.given() && g.mid_turn_notes.given() && g.long_message.given());
     }
 
     use crate::BackendKind;
@@ -3123,7 +3199,7 @@ mod tests {
         let (message, fix) = claude_code_failure(raw);
         assert!(message.starts_with("Claude Code is too old for the model it was asked to use") && message.contains("2.1.81"), "{message}");
         let fix = fix.unwrap_or_default();
-        assert!(fix.contains("claude update") && fix.contains("desktop app") && fix.contains("Settings → AI"), "{fix}");
+        assert!(fix.contains("claude update") && fix.contains("Settings → AI"), "{fix}");
         assert_eq!(claude_code_failure("rate limited"), ("Claude Code stopped: rate limited".to_string(), None));
     }
 
@@ -4336,7 +4412,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         reg.register(Arc::new(EchoAgent));
         assert_eq!(
             format!("{reg:?}"),
-            r#"["claude-code", "cursor-agent", "codex", "gemini-cli", "opencode", "antigravity", "hermes", "maki", "aider", "copilot", "grok", "dsh", "devin", "kimi-code", "zcode", "echo-agent"]"#
+            r#"["claude-code", "openclaude", "cursor-agent", "codex", "gemini-cli", "opencode", "antigravity", "hermes", "maki", "aider", "copilot", "grok", "dsh", "devin", "kimi-code", "zcode", "echo-agent"]"#
         );
     }
 
