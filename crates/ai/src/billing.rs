@@ -106,11 +106,15 @@ pub(crate) fn claude_sign_in(status: &serde_json::Value) -> Option<SignIn> {
         return Some(SignIn::bare(false));
     }
     let method = text("authMethod").map(str::to_ascii_lowercase);
-    let cloud = text("apiProvider").is_some_and(|p| !p.eq_ignore_ascii_case("firstParty"));
-    let billing = if cloud || method.as_deref().is_some_and(|m| m.contains("key") || m.contains("console")) {
-        Some(Billing::ApiKey)
-    } else if text("subscriptionType").is_some() || method.as_deref().is_some_and(|m| m == "claude.ai" || m.contains("oauth")) {
+    let provider = text("apiProvider").map(str::to_ascii_lowercase);
+    // OpenClaude (and similar forks) report ChatGPT Codex OAuth as `apiProvider: "codex"` with
+    // `authMethod: "third_party"`: that is a plan sign-in, not a cloud API key route like Bedrock.
+    let codex_oauth = provider.as_deref() == Some("codex");
+    let cloud = provider.as_deref().is_some_and(|p| p != "firstparty" && p != "codex");
+    let billing = if codex_oauth || text("subscriptionType").is_some() || method.as_deref().is_some_and(|m| m == "claude.ai" || m.contains("oauth")) {
         Some(Billing::Subscription)
+    } else if cloud || method.as_deref().is_some_and(|m| m.contains("key") || m.contains("console")) {
+        Some(Billing::ApiKey)
     } else {
         None
     };
@@ -181,6 +185,8 @@ mod tests {
         assert_eq!(claude_sign_in(&key), Some(SignIn { signed_in: true, billing: Some(Billing::ApiKey), account: Some("Org".into()) }));
         let cloud = json!({"loggedIn": true, "apiProvider": "bedrock"});
         assert_eq!(claude_sign_in(&cloud).and_then(|s| s.billing), Some(Billing::ApiKey));
+        let codex = json!({"loggedIn": true, "authMethod": "third_party", "apiProvider": "codex"});
+        assert_eq!(claude_sign_in(&codex).and_then(|s| s.billing), Some(Billing::Subscription), "OpenClaude ChatGPT Codex OAuth is a plan");
         let unknown = json!({"loggedIn": true, "authMethod": "something-new", "email": ""});
         assert_eq!(claude_sign_in(&unknown), Some(SignIn::bare(true)), "an unknown method and an empty account say nothing");
         let out = json!({"loggedIn": false, "email": "someone@example.com"});

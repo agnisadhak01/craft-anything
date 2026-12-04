@@ -653,10 +653,10 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                             });
                         }
                     }
-                    // The folder it keeps its sign-in in (Claude Code's CLAUDE_CONFIG_DIR), typed
-                    // so `~/` and hidden folders work, here or over SSH: another folder is another
+                    // The folder it keeps its sign-in in (`CLAUDE_CONFIG_DIR` / `OPENCLAUDE_CONFIG_DIR`),
+                    // typed so `~/` and hidden folders work, here or over SSH: another folder is another
                     // account. Saved on Enter or when the field is left; empty is its usual one.
-                    if craft_anything_ai::folder_var(b).is_some() {
+                    if let Some(folder_var) = craft_anything_ai::folder_var(b) {
                         let saved = app.backend_options.get(&b.name).and_then(|o| o.config_dir.clone()).unwrap_or_default();
                         let id = egui::Id::new(("agent-folder", &b.name));
                         // What was typed stays until it's saved (or refused, so it can be fixed).
@@ -665,13 +665,16 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                         }
                         let mut text = folder_drafts.get(&b.name).cloned().unwrap_or_else(|| saved.clone());
                         ui.add_space(theme::space::XS);
-                        let label = ui.label(RichText::new(tr("Claude Code folder (CLAUDE_CONFIG_DIR)")).size(theme::CAPTION).color(t.text_dim));
+                        let agent_label = craft_anything_ai::cli_agents::display_for(&b.model);
+                        let folder_caption = format!("{agent_label} folder ({folder_var})");
+                        let placeholder = if folder_var == "OPENCLAUDE_CONFIG_DIR" { "~/.openclaude" } else { "~/.claude" };
+                        let label = ui.label(RichText::new(tr(&folder_caption)).size(theme::CAPTION).color(t.text_dim));
                         ui.label(
                             RichText::new(tr("Its own sign-in, settings and conversations: another folder is another account. Empty: its usual folder."))
                                 .color(t.text_faint)
                                 .size(theme::CAPTION),
                         );
-                        let r = ui.add(widgets::field(ui, &mut text, "~/.claude").id(id).desired_width(260.0)).labelled_by(label.id);
+                        let r = ui.add(widgets::field(ui, &mut text, placeholder).id(id).desired_width(260.0)).labelled_by(label.id);
                         if r.changed() {
                             folder_drafts.insert(b.name.clone(), text.clone());
                         }

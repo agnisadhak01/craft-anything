@@ -186,6 +186,7 @@ impl BackendKind {
             BackendKind::OpenaiCompatible => &[],
             BackendKind::AgentCli => &[
                 "claude-code",
+                "openclaude",
                 "codex",
                 "copilot",
                 "grok",
@@ -364,8 +365,8 @@ pub const GEMINI_EFFORTS: [Effort; 4] = [Effort::Minimal, Effort::Low, Effort::M
 pub fn effort_levels(config: &BackendConfig) -> &'static [Effort] {
     match config.kind {
         BackendKind::Anthropic => &Effort::ALL,
-        // By adapter, not id: Claude Code is also saved as `claude`.
-        BackendKind::AgentCli if cli_agents::adapter_for(&config.model).ids().contains(&"claude-code") => &Effort::ALL,
+        // By adapter, not id: Claude Code is also saved as `claude`; OpenClaude shares its effort levels.
+        BackendKind::AgentCli if cli_agents::is_claude_family(cli_agents::adapter_for(&config.model).as_ref()) => &Effort::ALL,
         BackendKind::Gemini => &GEMINI_EFFORTS,
         BackendKind::Openai | BackendKind::Openrouter | BackendKind::OpenaiCompatible => &OPENAI_EFFORTS,
         BackendKind::AgentCli => &[],

@@ -347,7 +347,8 @@ impl AgentAdapters {
     pub fn built_in() -> AgentAdapters {
         AgentAdapters {
             adapters: vec![
-                Arc::new(ClaudeCode::default()),
+                Arc::new(ClaudeCode::claude_code()),
+                Arc::new(ClaudeCode::openclaude()),
                 Arc::new(Codex),
                 Arc::new(GeminiCli),
                 Arc::new(OpenCode),
@@ -469,23 +470,72 @@ fn session_full(v: &Value) -> bool {
     v.get("result").and_then(Value::as_str).is_some_and(|r| r.trim().starts_with(SESSION_FULL))
 }
 
-/// Claude Code in headless mode (flags checked against `claude --help`).
+/// Which Claude-compatible CLI this adapter drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ClaudeKind {
+    #[default]
+    ClaudeCode,
+    OpenClaude,
+}
+
+impl ClaudeKind {
+    pub(crate) fn display(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::OpenClaude => "OpenClaude",
+        }
+    }
+
+    pub(crate) fn program(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude",
+            Self::OpenClaude => "openclaude",
+        }
+    }
+
+    pub(crate) fn folder_var(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "CLAUDE_CONFIG_DIR",
+            Self::OpenClaude => "OPENCLAUDE_CONFIG_DIR",
+        }
+    }
+}
+
+/// Claude Code or OpenClaude in headless mode (flags checked against `claude --help` /
+/// `openclaude --help`: `-p`, stream-json, `--verbose`, `--resume`, MCP and permission tools).
 #[derive(Default)]
 pub struct ClaudeCode {
     /// The folder chosen for it ([`BackendOptions::config_dir`]); `None`: its usual one.
     folder: Option<std::path::PathBuf>,
+    kind: ClaudeKind,
 }
 
 impl ClaudeCode {
+    /// Anthropic's `claude` CLI.
+    pub fn claude_code() -> Self {
+        Self { folder: None, kind: ClaudeKind::ClaudeCode }
+    }
+
+    /// OpenClaude (`openclaude`), a Claude-compatible harness with its own config home.
+    pub fn openclaude() -> Self {
+        Self { folder: None, kind: ClaudeKind::OpenClaude }
+    }
+
     /// The folder it keeps its sign-in and sessions in: the chosen one, else its usual one.
     fn config_dir(&self) -> Option<std::path::PathBuf> {
-        self.folder.clone().or_else(claude_config_dir)
+        self.folder.clone().or_else(|| match self.kind {
+            ClaudeKind::ClaudeCode => claude_config_dir(),
+            ClaudeKind::OpenClaude => openclaude_config_dir(),
+        })
     }
 }
 
 impl AgentAdapter for ClaudeCode {
     fn ids(&self) -> &'static [&'static str] {
-        &["claude-code", "claude"]
+        match self.kind {
+            ClaudeKind::ClaudeCode => &["claude-code", "claude"],
+            ClaudeKind::OpenClaude => &["openclaude"],
+        }
     }
 
     fn answers_questions(&self) -> bool {
@@ -505,13 +555,24 @@ impl AgentAdapter for ClaudeCode {
     }
 
     fn model_in_use(&self, options: Option<&BackendOptions>) -> Option<String> {
-        Some(options.and_then(|options| options.cli_model.clone()).unwrap_or_else(|| "Claude Code default".into()))
+        let fallback = match self.kind {
+            ClaudeKind::ClaudeCode => "Claude Code default",
+            ClaudeKind::OpenClaude => "OpenClaude default",
+        };
+        Some(options.and_then(|options| options.cli_model.clone()).unwrap_or_else(|| fallback.into()))
     }
 
     fn model_choices(&self, _config: &BackendConfig, _options: &BackendOptions) -> Result<Vec<String>, ToolError> {
-        let mut models = vec![crate::anthropic::CLAUDE_CODE_DEFAULT.to_string()];
-        models.extend(crate::anthropic::MODELS.iter().map(|model| model.to_string()));
-        Ok(models)
+        match self.kind {
+            ClaudeKind::ClaudeCode => {
+                let mut models = vec![crate::anthropic::CLAUDE_CODE_DEFAULT.to_string()];
+                models.extend(crate::anthropic::MODELS.iter().map(|model| model.to_string()));
+                Ok(models)
+            }
+            // Codex OAuth accounts often cannot use Anthropic alias models; prefer OpenClaude's
+            // own settings (`default`) and the ChatGPT-Codex model verified on this harness.
+            ClaudeKind::OpenClaude => Ok(vec![crate::anthropic::CLAUDE_CODE_DEFAULT.to_string(), "gpt-6-luna".into()]),
+        }
     }
 
     fn offers_own_default(&self) -> bool {
@@ -597,7 +658,7 @@ impl AgentAdapter for ClaudeCode {
                     p.failure = Some(TurnFailure::new(FailureKind::ToolsUnavailable));
                     let status = server.get("status").and_then(Value::as_str).unwrap_or_default();
                     out.push(AgentEvent::Error {
-                        message: format!("Craft Anything's tools did not start in Claude Code (server status: {status})."),
+                        message: format!("Craft Anything's tools did not start in {} (server status: {status}).", self.kind.display()),
                         remediation: Some(
                             "Check the Craft Anything CLI and the agent failure log, then start a new build attempt after fixing the tool connection.".into(),
                         ),
@@ -619,12 +680,12 @@ impl AgentAdapter for ClaudeCode {
                     let failure = if plan_limit.is_some() { TurnFailure::new(FailureKind::UsageLimit) } else { TurnFailure::claude(code) };
                     p.failure = Some(failure);
                     let why = v.pointer("/message/content").map(content_text).unwrap_or_else(|| code.to_string());
-                    let (message, hint) = claude_code_failure_in(&why, self.folder.as_deref());
+                    let (message, hint) = claude_code_failure_in(&why, self.folder.as_deref(), self.kind);
                     let hint = plan_limit.map(|(kind, at)| plan_limit_fix(&kind, at, unix_now())).or(hint);
                     let remediation = hint.or_else(|| match failure.kind {
                         FailureKind::Authentication => self.sign_in_fix(),
                         FailureKind::Billing => Some("Check the account's credits, plan and spending limit before trying again.".into()),
-                        FailureKind::Configuration => Some("Check the chosen model and Claude Code settings before trying again.".into()),
+                        FailureKind::Configuration => Some(format!("Check the chosen model and {} settings before trying again.", self.kind.display())),
                         _ => None,
                     });
                     return vec![AgentEvent::Error { message, remediation, log: None }];
@@ -667,7 +728,7 @@ impl AgentAdapter for ClaudeCode {
                 if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) && no_such_session(v) {
                     p.session_missing = true;
                     out.push(AgentEvent::Error {
-                        message: "Claude Code's earlier conversation about this project isn't on this computer.".into(),
+                        message: format!("{}'s earlier conversation about this project isn't on this computer.", self.kind.display()),
                         remediation: Some(
                             "It was started on another computer or in another folder. Ask again: a new conversation starts from what the project already has."
                                 .into(),
@@ -678,14 +739,14 @@ impl AgentAdapter for ClaudeCode {
                     // Like a session that isn't here: the next message starts a new one.
                     p.session_missing = true;
                     out.push(AgentEvent::Error {
-                        message: "Claude Code's conversation about this project has grown too long to continue.".into(),
+                        message: format!("{}'s conversation about this project has grown too long to continue.", self.kind.display()),
                         remediation: Some("Ask again: a new conversation starts from what the project already has.".into()),
                         log: None,
                     });
                 } else if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
                     p.failure.get_or_insert(TurnFailure::new(FailureKind::Unknown));
                     let why = if s("result").is_empty() { s("subtype") } else { s("result") };
-                    let (message, remediation) = claude_code_failure_in(&why, self.folder.as_deref());
+                    let (message, remediation) = claude_code_failure_in(&why, self.folder.as_deref(), self.kind);
                     // The run keeps the turn's last error: a used-up plan limit keeps saying when it resets.
                     let plan_limit = p.failure.filter(|f| f.kind == FailureKind::UsageLimit).and(p.plan_limit.clone());
                     let remediation = plan_limit.map(|(kind, at)| plan_limit_fix(&kind, at, unix_now())).or(remediation);
@@ -701,17 +762,23 @@ impl AgentAdapter for ClaudeCode {
         true
     }
 
-    /// The person's own standalone Claude Code (see [`host_session_vars`]), in its chosen folder.
-    /// Under a Flatpak without one, it gets a folder it can write its conversations to (#506).
+    /// The person's own standalone Claude Code / OpenClaude (see [`host_session_vars`]), in its
+    /// chosen folder. Under a Flatpak without one, it gets a folder it can write its conversations
+    /// to (#506).
     fn process(&self, program: &str) -> Process {
         let proc = standalone(program);
+        let var = self.kind.folder_var();
         if let Some(dir) = &self.folder {
-            return proc.env("CLAUDE_CONFIG_DIR", dir);
+            return proc.env(var, dir);
         }
-        match flatpak_claude_dir() {
+        let flatpak_dir = match self.kind {
+            ClaudeKind::ClaudeCode => flatpak_claude_dir(),
+            ClaudeKind::OpenClaude => flatpak_openclaude_dir(),
+        };
+        match flatpak_dir {
             Some(dir) => {
                 let _ = std::fs::create_dir_all(&dir);
-                proc.env("CLAUDE_CONFIG_DIR", dir)
+                proc.env(var, dir)
             }
             None => proc,
         }
@@ -721,13 +788,14 @@ impl AgentAdapter for ClaudeCode {
         self.sign_in(program).map(|s| s.signed_in)
     }
 
-    /// `claude auth status --json`, read for sign-in, plan or key, and account (see
-    /// [`crate::billing::claude_sign_in`]).
+    /// `auth status --json`, read for sign-in, plan or key, and account (see
+    /// [`crate::billing::claude_sign_in`]). OpenClaude keeps the same JSON shape.
     fn sign_in(&self, program: &str) -> Option<crate::billing::SignIn> {
+        let label = self.kind.program();
         let out = match self.process(program).args(["auth", "status", "--json"]).timeout(Duration::from_secs(15)).stdout_cap(64 * 1024).run() {
             Ok(out) => out,
             Err(e) => {
-                log::debug!("claude auth status --json didn't run: {e}");
+                log::debug!("{label} auth status --json didn't run: {e}");
                 return None;
             }
         };
@@ -735,45 +803,55 @@ impl AgentAdapter for ClaudeCode {
         // isn't a reason to call the person signed out (#1830).
         let text = out.stdout_text();
         let Some(json) = first_json_object(&text) else {
-            log::debug!("claude auth status --json: exit {:?}, {} bytes on stdout, no JSON object in it", out.code, text.len());
+            log::debug!("{label} auth status --json: exit {:?}, {} bytes on stdout, no JSON object in it", out.code, text.len());
             return None;
         };
         let v: Value = match serde_json::from_str(json) {
             Ok(v) => v,
             Err(e) => {
                 // The answer's wording, never its content: it names an account and a token mode.
-                log::debug!("claude auth status --json: exit {:?}, {} bytes on stdout, its JSON didn't parse: {e}", out.code, text.len());
+                log::debug!("{label} auth status --json: exit {:?}, {} bytes on stdout, its JSON didn't parse: {e}", out.code, text.len());
                 return None;
             }
         };
         let status = crate::billing::claude_sign_in(&v);
         let signed = status.as_ref().map(|s| s.signed_in);
         if signed != Some(true) {
-            log::debug!("claude auth status --json: exit {:?}, {} bytes on stdout, loggedIn: {signed:?}", out.code, text.len());
+            log::debug!("{label} auth status --json: exit {:?}, {} bytes on stdout, loggedIn: {signed:?}", out.code, text.len());
         }
         status
     }
 
-    /// The account its `.claude.json` names (`oauthAccount`), kept there while the sign-in itself
-    /// is in the system's keychain. In a chosen folder the file is inside it; with its usual
-    /// `~/.claude`, it's beside it in the home folder.
+    /// Whether a prior sign-in left a durable marker. Claude Code: `.claude.json` names
+    /// `oauthAccount`. OpenClaude: a credentials file exists under its config home (contents are
+    /// never read), or the same `.claude.json` account marker when present.
     fn signed_in_before(&self) -> bool {
-        let set = self.folder.clone().or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()).map(std::path::PathBuf::from));
-        let file = match set.or_else(flatpak_claude_dir) {
-            Some(dir) => dir.join(".claude.json"),
-            None => match dirs::home_dir() {
-                Some(home) => home.join(".claude.json"),
-                None => return false,
-            },
-        };
-        claude_names_account(&file)
+        match self.kind {
+            ClaudeKind::ClaudeCode => {
+                let set = self.folder.clone().or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()).map(std::path::PathBuf::from));
+                let file = match set.or_else(flatpak_claude_dir) {
+                    Some(dir) => dir.join(".claude.json"),
+                    None => match dirs::home_dir() {
+                        Some(home) => home.join(".claude.json"),
+                        None => return false,
+                    },
+                };
+                claude_names_account(&file)
+            }
+            ClaudeKind::OpenClaude => {
+                let Some(dir) = self.config_dir() else {
+                    return false;
+                };
+                dir.join(".credentials.json").is_file() || claude_names_account(&dir.join(".claude.json"))
+            }
+        }
     }
 
     fn sign_in_fix(&self) -> Option<String> {
-        sign_in_hint_in("login", in_flatpak(), self.folder.as_deref())
+        sign_in_hint_in("login", in_flatpak(), self.folder.as_deref(), self.kind)
     }
 
-    /// The session under Claude Code's own folder (see [`claude_session_file`]).
+    /// The session under the CLI's own folder (see [`claude_session_file`]).
     fn session_file(&self, id: &str) -> Option<std::path::PathBuf> {
         claude_session_file(&self.config_dir()?, id)
     }
@@ -783,19 +861,21 @@ impl AgentAdapter for ClaudeCode {
         claude_handoff(saved, max)
     }
 
-    /// Back under Claude Code's own folder (see [`claude_restore`]); without one there's nowhere
-    /// to put it, which is said.
+    /// Back under the CLI's own folder (see [`claude_restore`]); without one there's nowhere to put
+    /// it, which is said.
     fn restore_session(&self, id: &str, saved: &[u8], cwd: &std::path::Path) -> Result<bool, ToolError> {
-        let config = self.config_dir().ok_or_else(|| ToolError::new(ErrorCode::BadSettings, "Couldn't find Claude Code's folder on this computer."))?;
+        let config = self
+            .config_dir()
+            .ok_or_else(|| ToolError::new(ErrorCode::BadSettings, format!("Couldn't find {}'s folder on this computer.", self.kind.display())))?;
         claude_restore(&config, id, saved, cwd)
     }
 
     fn folder_var(&self) -> Option<&'static str> {
-        Some("CLAUDE_CONFIG_DIR")
+        Some(self.kind.folder_var())
     }
 
     fn in_folder(&self, folder: std::path::PathBuf) -> Option<Arc<dyn AgentAdapter>> {
-        Some(Arc::new(ClaudeCode { folder: Some(folder) }))
+        Some(Arc::new(ClaudeCode { folder: Some(folder), kind: self.kind }))
     }
 }
 
@@ -805,6 +885,14 @@ impl AgentAdapter for ClaudeCode {
 fn claude_config_dir() -> Option<std::path::PathBuf> {
     let set = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     set.or_else(flatpak_claude_dir).or_else(|| dirs::home_dir().map(|h| h.join(".claude")))
+}
+
+/// OpenClaude's own folder: `OPENCLAUDE_CONFIG_DIR` when set, else a Flatpak-writable folder, else
+/// `~/.openclaude`. Never falls through to `CLAUDE_CONFIG_DIR` / `~/.claude`, so Claude Code's
+/// sign-in stays separate.
+fn openclaude_config_dir() -> Option<std::path::PathBuf> {
+    let set = std::env::var_os("OPENCLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    set.or_else(flatpak_openclaude_dir).or_else(|| dirs::home_dir().map(|h| h.join(".openclaude")))
 }
 
 pub use craft_anything_platform::in_flatpak;
@@ -821,6 +909,16 @@ pub fn flatpak_claude_dir() -> Option<std::path::PathBuf> {
 
 pub fn flatpak_claude_dir_in(flatpak: bool, chosen: bool, data: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
     (flatpak && !chosen).then_some(data?.join("craft-anything").join("claude"))
+}
+
+/// Flatpak-writable OpenClaude config home when `OPENCLAUDE_CONFIG_DIR` isn't set.
+pub fn flatpak_openclaude_dir() -> Option<std::path::PathBuf> {
+    let chosen = std::env::var_os("OPENCLAUDE_CONFIG_DIR").is_some_and(|v| !v.is_empty());
+    flatpak_openclaude_dir_in(in_flatpak(), chosen, dirs::data_dir())
+}
+
+pub fn flatpak_openclaude_dir_in(flatpak: bool, chosen: bool, data: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    (flatpak && !chosen).then_some(data?.join("craft-anything").join("openclaude"))
 }
 
 /// Claude Code's name for the folder a session ran in: the path with everything but letters and
