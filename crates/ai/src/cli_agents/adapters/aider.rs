@@ -547,6 +547,7 @@ mod tests {
             question: false,
             message_file,
             run_dir: None,
+            workspace: None,
         })
     }
 

@@ -43,6 +43,7 @@ pub const MCP_NAME: &str = "craft-anything";
 /// Known agent CLIs: (agent id, program, display name).
 pub const KNOWN: &[(&str, &str, &str)] = &[
     ("claude-code", "claude", "Claude Code"),
+    ("cursor-agent", "cursor-agent", "Cursor Agent"),
     ("codex", "codex", "Codex"),
     ("copilot", "copilot", "GitHub Copilot"),
     ("grok", "grok", "Grok Build"),
@@ -108,6 +109,14 @@ fn program_in_with_desktop(
     }
     let path = Path::new(chosen);
     let bare = path.parent().is_none_or(|p| p.as_os_str().is_empty());
+    // A saved editor `cursor` path is never started as Cursor Agent.
+    if local && usual == "cursor-agent" && (leads_to_cursor_editor(path) || (bare && path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("cursor")))) {
+        return match usual_program_with_desktop(&usual, search, desktop(&usual))? {
+            Some(program) => Ok(program),
+            None if bare => Ok(chosen.to_string()),
+            None => Err(desktop_app_error(path)),
+        };
+    }
     // A saved `claude`, by name or as the desktop app's own file, is looked up as the usual one is,
     // so it never starts the desktop app.
     let named_claude = bare && path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case(&usual));
@@ -157,6 +166,15 @@ fn usual_program_with_desktop(usual: &str, search: Option<std::ffi::OsString>, d
 }
 
 fn desktop_app_error(app: &Path) -> ToolError {
+    if is_cursor_editor(app) {
+        return ToolError::new(
+            ErrorCode::EngineMissing,
+            format!("Cursor Agent isn't installed: the `cursor` found ({}) is the Cursor editor, which can't build headless.", app.display()),
+        )
+        .with_remediation(
+            "Install Cursor Agent CLI (`irm https://cursor.com/install?win32=true | iex` on Windows), ensure `cursor-agent` or `agent` is on PATH, then try again.",
+        );
+    }
     ToolError::new(
         ErrorCode::EngineMissing,
         format!("Claude Code isn't installed: the `claude` found ({}) is the Claude desktop app, which can't build.", app.display()),
@@ -226,6 +244,8 @@ fn macos_codex_in(roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
 const IN_DESKTOP_APP: &[(&str, &str, Option<&str>)] = &[
     ("opencode", r"Programs\ai.opencode.desktop\resources\opencode-cli.exe", None),
     ("zcode", r"Programs\ZCode\ZCode.exe", Some(r"Programs\ZCode\resources\glm\zcode.cjs")),
+    // Cursor Agent CLI installer (`irm https://cursor.com/install?win32=true | iex`).
+    ("cursor-agent", r"cursor-agent\cursor-agent.cmd", None),
 ];
 
 fn local_app_data() -> Option<PathBuf> {
@@ -313,8 +333,63 @@ fn pick_program(program: &str, desktop: Option<PathBuf>, probe_budget: Duration,
         let candidates = opencode_candidates(program, &mut matches_of, desktop);
         return pick_opencode_candidate(candidates, probe_budget);
     }
+    if is_cursor_agent_name(program) {
+        return pick_cursor_agent(program, &mut matches_of, desktop);
+    }
     let matches = matches_of(program);
     matches.into_iter().find(|p| program != "claude" || !leads_to_claude_desktop(p)).or(desktop)
+}
+
+/// Bare `cursor-agent` / `agent` names (with Windows shim extensions), never the editor `cursor`.
+fn is_cursor_agent_name(program: &str) -> bool {
+    let path = Path::new(program);
+    let bare = path.parent().is_none_or(|p| p.as_os_str().is_empty());
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let stem_ok = stem.eq_ignore_ascii_case("cursor-agent") || stem.eq_ignore_ascii_case("agent");
+    let ext_ok = path.extension().is_none_or(|ext| {
+        ext.eq_ignore_ascii_case("exe")
+            || ext.eq_ignore_ascii_case("cmd")
+            || ext.eq_ignore_ascii_case("bat")
+            || ext.eq_ignore_ascii_case("com")
+            || ext.eq_ignore_ascii_case("ps1")
+    });
+    bare && stem_ok && ext_ok
+}
+
+/// Prefer `cursor-agent` under its install folder; fall back to `agent`; never the editor `cursor`.
+fn pick_cursor_agent(program: &str, matches_of: &mut impl FnMut(&str) -> Vec<PathBuf>, desktop: Option<PathBuf>) -> Option<PathBuf> {
+    let mut matches = matches_of(program);
+    let stem = Path::new(program).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if stem.eq_ignore_ascii_case("cursor-agent") {
+        matches.extend(matches_of("agent"));
+    } else if stem.eq_ignore_ascii_case("agent") {
+        matches.extend(matches_of("cursor-agent"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut candidates = Vec::new();
+    for candidate in matches.into_iter().chain(desktop) {
+        if is_cursor_editor(&candidate) {
+            continue;
+        }
+        if seen.insert(candidate_key(&candidate)) {
+            candidates.push(candidate);
+        }
+    }
+    candidates.iter().find(|p| p.to_string_lossy().to_ascii_lowercase().contains("cursor-agent")).cloned().or_else(|| candidates.into_iter().next())
+}
+
+/// The Cursor **editor** CLI (`resources/app/bin/cursor`), which opens windows and cannot build.
+pub(crate) fn is_cursor_editor(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('/', r"\").to_ascii_lowercase();
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if !stem.eq_ignore_ascii_case("cursor") {
+        return false;
+    }
+    text.contains(r"resources\app\bin") || text.contains(r"\cursor\resources\") || text.contains("/cursor.app/") || text.contains(r"\cursor.app\")
+}
+
+fn leads_to_cursor_editor(path: &Path) -> bool {
+    is_cursor_editor(path) || std::fs::canonicalize(path).is_ok_and(|target| is_cursor_editor(&target))
 }
 
 /// Cached OpenCode 2 probe result for one normalized path, invalidated when its file metadata
@@ -548,7 +623,7 @@ pub fn build_args(
     resume: Option<&str>,
     access: Access,
 ) -> Vec<String> {
-    args_for(adapter, opts, prompt, preamble, mcp, resume, access, None, None)
+    args_for(adapter, opts, prompt, preamble, mcp, resume, access, None, None, None)
 }
 
 /// [`build_args`], with the message already written to `message_file` for an adapter that
@@ -564,13 +639,14 @@ fn args_for(
     access: Access,
     message_file: Option<&Path>,
     run_dir: Option<&Path>,
+    workspace: Option<&Path>,
 ) -> Vec<String> {
     // A leading dash would be read as a flag.
     let prompt = if prompt.starts_with('-') { format!(" {prompt}") } else { prompt.to_string() };
     let builder = matches!(access, Access::Build | Access::CleanRoomBuild);
     let question = matches!(access, Access::Question | Access::CleanRoomQuestion);
     let reads_checked = matches!(access, Access::CleanRoomBuild | Access::CleanRoomQuestion | Access::CleanRoomAnalyse);
-    adapter.args(&ArgsCx { options: opts, prompt: &prompt, preamble, mcp, resume, builder, reads_checked, question, message_file, run_dir })
+    adapter.args(&ArgsCx { options: opts, prompt: &prompt, preamble, mcp, resume, builder, reads_checked, question, message_file, run_dir, workspace })
 }
 
 /// The message written to a private file for one run, removed when the run is over.
@@ -1404,6 +1480,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
         access,
         message_file.as_ref().map(|f| f.0.as_path()),
         run_dir.as_ref().map(|d| d.0.as_path()),
+        cwd.as_deref(),
     );
     // A message the command line can't hold is refused here, with a fix, rather than by the
     // system with "The filename or extension is too long" (#402).
@@ -2411,6 +2488,30 @@ mod tests {
         assert_eq!(crate::config::config_dir_in("~/a", None), None, "no home to put it in");
         assert_eq!(crate::config::config_dir_in("/srv/c", None), Some(std::path::PathBuf::from("/srv/c")));
     }
+    /// Cursor Agent is a distinct harness: Agent CLI (`cursor-agent`/`agent`), never the editor.
+    #[test]
+    fn cursor_agent_is_a_distinct_harness_and_rejects_the_editor() {
+        assert_eq!(program_for("cursor-agent"), "cursor-agent");
+        assert_eq!(display_for("cursor-agent"), "Cursor Agent");
+        let adapter = adapter_for("cursor-agent");
+        assert!(adapter.ids().contains(&"cursor-agent"));
+        assert!(adapter.resumes());
+        assert!(adapter.prompt_on_stdin());
+        assert!(adapter.answers_questions());
+        for editor in [
+            r"C:\Program Files\cursor\resources\app\bin\cursor.cmd",
+            r"C:\Program Files\cursor\resources\app\bin\cursor.exe",
+            "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
+        ] {
+            let editor = PathBuf::from(editor.replace('\\', std::path::MAIN_SEPARATOR_STR));
+            assert!(is_cursor_editor(&editor), "{}", editor.display());
+        }
+        for cli in [r"C:\Users\x\AppData\Local\cursor-agent\cursor-agent.cmd", r"C:\Users\x\AppData\Local\cursor-agent\agent.cmd"] {
+            let cli = PathBuf::from(cli.replace('\\', std::path::MAIN_SEPARATOR_STR));
+            assert!(!is_cursor_editor(&cli), "{}", cli.display());
+        }
+    }
+
     use crate::BackendKind;
 
     /// Explicit OpenCode picks run natively, where the tool server comes through inline config.
@@ -4235,7 +4336,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         reg.register(Arc::new(EchoAgent));
         assert_eq!(
             format!("{reg:?}"),
-            r#"["claude-code", "codex", "gemini-cli", "opencode", "antigravity", "hermes", "maki", "aider", "copilot", "grok", "dsh", "devin", "kimi-code", "zcode", "echo-agent"]"#
+            r#"["claude-code", "cursor-agent", "codex", "gemini-cli", "opencode", "antigravity", "hermes", "maki", "aider", "copilot", "grok", "dsh", "devin", "kimi-code", "zcode", "echo-agent"]"#
         );
     }
 

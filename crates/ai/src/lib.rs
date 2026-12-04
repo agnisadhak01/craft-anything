@@ -186,6 +186,7 @@ impl BackendKind {
             BackendKind::OpenaiCompatible => &[],
             BackendKind::AgentCli => &[
                 "claude-code",
+                "cursor-agent",
                 "codex",
                 "copilot",
                 "grok",

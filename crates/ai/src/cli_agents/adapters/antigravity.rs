@@ -135,6 +135,7 @@ mod tests {
             question: false,
             message_file: None,
             run_dir: None,
+            workspace: None,
         })
     }
 

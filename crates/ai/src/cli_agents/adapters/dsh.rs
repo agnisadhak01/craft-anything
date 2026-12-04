@@ -381,6 +381,7 @@ mod tests {
             question,
             message_file: None,
             run_dir,
+            workspace: None,
         };
         (DeepSeekHarness.args(&cx), mcp.clone())
     }

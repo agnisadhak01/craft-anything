@@ -8,6 +8,7 @@ use super::*;
 mod aider;
 mod antigravity;
 mod copilot;
+mod cursor_agent;
 mod devin;
 mod dsh;
 mod grok;
@@ -19,6 +20,7 @@ mod zcode;
 pub use aider::Aider;
 pub use antigravity::Antigravity;
 pub use copilot::Copilot;
+pub use cursor_agent::CursorAgent;
 pub use devin::Devin;
 pub use dsh::DeepSeekHarness;
 pub use grok::Grok;
@@ -51,6 +53,9 @@ pub struct ArgsCx<'a> {
     /// a folder of that run's own, which the caller deletes when the run is over. `None`: this
     /// run keeps nothing, or the folder couldn't be made.
     pub run_dir: Option<&'a Path>,
+    /// Project folder the agent process uses as cwd (and where project MCP config is merged).
+    /// `None` over SSH, in grants tests, or when no project is open.
+    pub workspace: Option<&'a Path>,
 }
 
 /// One way of driving an agent CLI.
@@ -348,6 +353,7 @@ impl AgentAdapters {
         AgentAdapters {
             adapters: vec![
                 Arc::new(ClaudeCode::default()),
+                Arc::new(CursorAgent),
                 Arc::new(Codex),
                 Arc::new(GeminiCli),
                 Arc::new(OpenCode),
