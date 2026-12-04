@@ -170,7 +170,7 @@ impl Registry {
             "name": spec.id,
             "title": spec.title,
             "description": spec.summary,
-            "inputSchema": self.input_schema(spec),
+            "inputSchema": crate::tool::for_model_apis(self.input_schema(spec)),
             "annotations": {
                 "title": spec.title,
                 "readOnlyHint": spec.effects.read_only_hint(),
@@ -185,6 +185,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     #[test]
     fn every_tool_is_well_formed() {
@@ -207,6 +208,51 @@ mod tests {
             for (property, value) in schema["properties"].as_object().into_iter().flatten() {
                 assert!(value.is_object(), "{}.{property} schema must be an object, got {value}", spec.id);
             }
+        }
+    }
+
+    /// Codex / OpenClaude reject `$ref` nodes that also carry `type` (or other keywords). The
+    /// failing live case was `core_unknown_add` → `properties.severity.anyOf[0]`.
+    #[test]
+    fn mcp_schemas_never_put_keywords_beside_a_ref() {
+        let r = Registry::with_all_tools();
+        let mut bad = Vec::new();
+        for spec in r.all() {
+            collect_ref_siblings(&r.mcp_descriptor(spec)["inputSchema"], spec.id, &mut bad);
+        }
+        assert!(bad.is_empty(), "MCP $ref nodes with sibling keywords: {bad:?}");
+        let schema = &r.mcp_descriptor(r.get("core_unknown_add").unwrap())["inputSchema"];
+        let severity = &schema["properties"]["severity"];
+        assert!(severity.get("$ref").is_none(), "severity should be inlined for model APIs, got {severity}");
+        assert!(!serde_json::to_string(severity).unwrap().contains("\"$ref\""), "severity must not nest a $ref after inlining: {severity}");
+    }
+
+    fn collect_ref_siblings(schema: &Value, tool: &str, out: &mut Vec<String>) {
+        match schema {
+            Value::Object(obj) => {
+                if obj.contains_key("$ref") && obj.len() > 1 {
+                    let extras: Vec<&str> = obj.keys().filter(|k| k.as_str() != "$ref").map(|k| k.as_str()).collect();
+                    out.push(format!("{tool}: $ref with {extras:?}"));
+                }
+                for (key, child) in obj {
+                    match key.as_str() {
+                        "properties" | "patternProperties" | "$defs" | "definitions" => {
+                            if let Value::Object(map) = child {
+                                for (name, sub) in map {
+                                    collect_ref_siblings(sub, &format!("{tool}.{name}"), out);
+                                }
+                            }
+                        }
+                        _ => collect_ref_siblings(child, tool, out),
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    collect_ref_siblings(child, tool, out);
+                }
+            }
+            _ => {}
         }
     }
 

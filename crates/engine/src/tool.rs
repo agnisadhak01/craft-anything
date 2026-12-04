@@ -298,8 +298,160 @@ impl ToolSpec {
 }
 
 /// JSON Schema for a params type.
+///
+/// Subschemas are inlined so model APIs (Codex / OpenAI function tools) never see a `$ref` next to
+/// other keywords — OpenClaude and Codex reject that with `invalid_function_parameters`.
 pub fn schema_of<T: schemars::JsonSchema>() -> Value {
-    serde_json::to_value(schemars::schema_for!(T)).unwrap_or(Value::Null)
+    let mut settings = schemars::generate::SchemaSettings::draft2020_12();
+    settings.inline_subschemas = true;
+    let schema = settings.into_generator().into_root_schema_for::<T>();
+    for_model_apis(serde_json::to_value(schema).unwrap_or(Value::Null))
+}
+
+/// Deepest schema nesting rewritten when preparing a schema for a model API.
+const MAX_PROVIDER_SCHEMA_DEPTH: usize = 64;
+
+/// Shape a tool's input schema for model APIs and MCP `tools/list`: drop root meta keys those
+/// APIs dislike, inline local `$ref`s, and leave any remaining `$ref` without sibling keywords
+/// (Codex / OpenAI: `$ref cannot have keywords {…}`).
+pub fn for_model_apis(mut schema: Value) -> Value {
+    if let Some(o) = schema.as_object_mut() {
+        o.remove("$schema");
+        o.remove("title");
+    }
+    inline_local_refs(&mut schema);
+    strip_ref_siblings(&mut schema, 0);
+    schema
+}
+
+/// Replace each local `#/$defs/…` or `#/definitions/…` `$ref` with a copy of its definition so
+/// providers that merge a definition onto a `$ref` node cannot invent `$ref`+`type` siblings.
+fn inline_local_refs(root: &mut Value) {
+    let defs = root.get("$defs").cloned().unwrap_or(Value::Null);
+    let definitions = root.get("definitions").cloned().unwrap_or(Value::Null);
+    let mut stack = Vec::new();
+    inline_node(root, &defs, &definitions, &mut stack, 0);
+    if !schema_has_ref(root)
+        && let Some(o) = root.as_object_mut()
+    {
+        o.remove("$defs");
+        o.remove("definitions");
+    }
+}
+
+fn schema_has_ref(schema: &Value) -> bool {
+    match schema {
+        Value::Object(o) => o.contains_key("$ref") || o.values().any(schema_has_ref),
+        Value::Array(a) => a.iter().any(schema_has_ref),
+        _ => false,
+    }
+}
+
+fn inline_node(node: &mut Value, defs: &Value, definitions: &Value, stack: &mut Vec<String>, depth: usize) {
+    if depth >= MAX_PROVIDER_SCHEMA_DEPTH {
+        return;
+    }
+    let Some(obj) = node.as_object_mut() else {
+        if let Value::Array(items) = node {
+            for item in items {
+                inline_node(item, defs, definitions, stack, depth + 1);
+            }
+        }
+        return;
+    };
+    if let Some(reference) = obj.get("$ref").and_then(Value::as_str).map(str::to_string)
+        && let Some((bag, name)) = local_def_name(&reference)
+    {
+        if stack.iter().any(|n| n == &name) {
+            // Cycle: keep a bare `$ref` so the walk ends.
+            *obj = serde_json::Map::from_iter([("$ref".into(), Value::String(reference))]);
+            return;
+        }
+        let source = match bag {
+            "defs" => defs.get(&name),
+            _ => definitions.get(&name),
+        };
+        if let Some(def) = source {
+            stack.push(name);
+            *node = def.clone();
+            inline_node(node, defs, definitions, stack, depth + 1);
+            stack.pop();
+            return;
+        }
+    }
+    // Map keys under these are names, not keywords — walk their values only.
+    for key in ["properties", "patternProperties", "$defs", "definitions"] {
+        if let Some(Value::Object(map)) = obj.get_mut(key) {
+            for child in map.values_mut() {
+                inline_node(child, defs, definitions, stack, depth + 1);
+            }
+        }
+    }
+    for key in ["items", "additionalItems", "contains", "not", "if", "then", "else", "additionalProperties"] {
+        if let Some(child) = obj.get_mut(key) {
+            inline_node(child, defs, definitions, stack, depth + 1);
+        }
+    }
+    for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+        if let Some(Value::Array(items)) = obj.get_mut(key) {
+            for child in items {
+                inline_node(child, defs, definitions, stack, depth + 1);
+            }
+        }
+    }
+}
+
+fn local_def_name(reference: &str) -> Option<(&'static str, String)> {
+    let path = reference.strip_prefix('#')?;
+    if let Some(name) = path.strip_prefix("/$defs/") {
+        return Some(("defs", name.to_string()));
+    }
+    if let Some(name) = path.strip_prefix("/definitions/") {
+        return Some(("definitions", name.to_string()));
+    }
+    None
+}
+
+/// A `$ref` node keeps only `$ref`. OpenAI / Codex reject siblings such as `type` or `description`.
+fn strip_ref_siblings(schema: &mut Value, depth: usize) {
+    if depth >= MAX_PROVIDER_SCHEMA_DEPTH {
+        return;
+    }
+    match schema {
+        Value::Object(obj) => {
+            if obj.contains_key("$ref") {
+                let reference = obj.get("$ref").cloned().unwrap_or(Value::Null);
+                obj.clear();
+                obj.insert("$ref".into(), reference);
+                return;
+            }
+            for key in ["properties", "patternProperties", "$defs", "definitions"] {
+                if let Some(Value::Object(map)) = obj.get_mut(key) {
+                    for child in map.values_mut() {
+                        strip_ref_siblings(child, depth + 1);
+                    }
+                }
+            }
+            for key in ["items", "additionalItems", "contains", "not", "if", "then", "else", "additionalProperties"] {
+                if let Some(child) = obj.get_mut(key) {
+                    strip_ref_siblings(child, depth + 1);
+                }
+            }
+            for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+                if let Some(Value::Array(items)) = obj.get_mut(key) {
+                    for child in items {
+                        strip_ref_siblings(child, depth + 1);
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                strip_ref_siblings(child, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The schema of a tool that takes no params.
@@ -560,6 +712,40 @@ mod parameter_tests {
     use super::*;
     use craft_anything_evidence::ErrorCode;
     use serde_json::json;
+
+    /// OpenClaude / Codex: a `$ref` that still carries `type` (after a client merges the def) is
+    /// refused. Inlining and stripping siblings must leave only a bare `$ref` or no `$ref`.
+    #[test]
+    fn for_model_apis_inlines_refs_and_strips_siblings() {
+        let raw = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "RecordUnknownParams",
+            "type": "object",
+            "properties": {
+                "severity": {
+                    "anyOf": [
+                        { "$ref": "#/$defs/SeverityParam", "type": "string" },
+                        { "type": "null" }
+                    ]
+                }
+            },
+            "$defs": {
+                "SeverityParam": { "type": "string", "enum": ["low", "medium", "high", "critical"] }
+            }
+        });
+        let cleaned = for_model_apis(raw);
+        assert!(cleaned.get("$schema").is_none() && cleaned.get("title").is_none());
+        assert!(cleaned.get("$defs").is_none(), "{cleaned}");
+        let severity = &cleaned["properties"]["severity"];
+        assert_eq!(severity["anyOf"][0], json!({"type": "string", "enum": ["low", "medium", "high", "critical"]}));
+        assert_eq!(severity["anyOf"][1], json!({"type": "null"}));
+        // A leftover `$ref` that could not be resolved keeps no siblings.
+        let leftover = for_model_apis(json!({
+            "type": "object",
+            "properties": { "x": { "$ref": "#/$defs/Missing", "description": "x", "type": "string" } }
+        }));
+        assert_eq!(leftover["properties"]["x"], json!({"$ref": "#/$defs/Missing"}));
+    }
 
     #[derive(Debug, Deserialize, PartialEq)]
     #[serde(deny_unknown_fields)]
